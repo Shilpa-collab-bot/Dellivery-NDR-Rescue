@@ -1,7 +1,7 @@
-﻿import json
+import json
 import os
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -16,9 +16,9 @@ from app.db import (
     Conversation,
     Message,
     Shipment,
+    SessionLocal,
     TimelineEvent,
     WritebackAttempt,
-    SessionLocal,
     init_db,
 )
 from app.safety import mask_pii
@@ -26,6 +26,9 @@ from app.tms_client import TMSClient, build_idempotency_key
 
 init_db()
 app = FastAPI(title="Dellivery NDR Rescue")
+
+# Keep per-conversation evaluator TMS keys in memory only (never logged or persisted)
+_CONV_TMS_KEYS: Dict[str, str] = {}
 
 
 def get_db():
@@ -71,8 +74,8 @@ async def perform_idempotent_writeback(
     outcome: Dict[str, Any],
 ) -> Dict[str, Any]:
     action_type = outcome["action_type"]
-    payload_hash = build_idempotency_key(awb, action_type, outcome).split(":")[-1]
     idem_key = build_idempotency_key(awb, action_type, outcome)
+    payload_hash = idem_key.split(":")[-1]
 
     existing = (
         db.query(WritebackAttempt)
@@ -98,21 +101,44 @@ async def perform_idempotent_writeback(
         resp = await client.write_back_outcome(awb, action_type, outcome, idem_key)
         attempt.status = "confirmed"
         attempt.tms_response_json = json.dumps(resp, default=str)
-        log_timeline(db, awb, "tms_writeback_confirmed", {"action_type": action_type, "idempotency_key": idem_key})
+        log_timeline(
+            db,
+            awb,
+            "tms_writeback_confirmed",
+            {"action_type": action_type, "idempotency_key": idem_key},
+        )
         return {"status": "confirmed", "idempotency_key": idem_key}
     except Exception as exc:
+        # Lost-response reconciliation: check if TMS already reflects the updated state
         try:
             shipment_state = await client.get_shipment_by_awb(awb)
-            if shipment_state.get("status") in ("rescheduled", "address_updated", "prepaid_switched", "rto_confirmed"):
+            if shipment_state.get("status") in (
+                "rescheduled",
+                "address_updated",
+                "prepaid_switched",
+                "rto_confirmed",
+            ):
                 attempt.status = "confirmed"
-                attempt.tms_response_json = json.dumps({"reconciled": True, "state": shipment_state}, default=str)
-                log_timeline(db, awb, "tms_writeback_reconciled", {"action_type": action_type, "idempotency_key": idem_key})
+                attempt.tms_response_json = json.dumps(
+                    {"reconciled": True, "state": shipment_state}, default=str
+                )
+                log_timeline(
+                    db,
+                    awb,
+                    "tms_writeback_reconciled",
+                    {"action_type": action_type, "idempotency_key": idem_key},
+                )
                 return {"status": "reconciled", "idempotency_key": idem_key}
         except Exception:
             pass
         attempt.status = "needs_reconcile"
         attempt.tms_response_json = json.dumps({"error": str(exc)}, default=str)
-        log_timeline(db, awb, "tms_writeback_needs_reconcile", {"action_type": action_type, "idempotency_key": idem_key})
+        log_timeline(
+            db,
+            awb,
+            "tms_writeback_needs_reconcile",
+            {"action_type": action_type, "idempotency_key": idem_key},
+        )
         return {"status": "needs_reconcile", "idempotency_key": idem_key}
 
 
@@ -131,7 +157,11 @@ async def eval_start_conversation(req: EvalStartRequest, db: Session = Depends(g
     try:
         client = TMSClient(api_key=req.tms_api_key)
         tms_data = await client.get_shipment_by_awb(req.awb)
-        failure_reason = tms_data.get("failure_reason") or tms_data.get("ndr_reason") or failure_reason
+        failure_reason = (
+            tms_data.get("failure_reason")
+            or tms_data.get("ndr_reason")
+            or failure_reason
+        )
         brand_id = tms_data.get("brand_id")
     except Exception as exc:
         log_timeline(db, req.awb, "tms_read_fallback", {"error": mask_pii(str(exc))})
@@ -148,10 +178,14 @@ async def eval_start_conversation(req: EvalStartRequest, db: Session = Depends(g
         db.flush()
 
     conv_id = f"conv_{uuid.uuid4().hex[:12]}"
+    _CONV_TMS_KEYS[conv_id] = req.tms_api_key
+
     greeting = opening_message(req.awb, shipment.failure_reason, shipment.language or "en")
     conv = Conversation(id=conv_id, shipment_id=shipment.id, status="active")
     db.add(conv)
-    db.add(Message(conversation_id=conv_id, sender="agent", text_masked=mask_pii(greeting)))
+    db.add(
+        Message(conversation_id=conv_id, sender="agent", text_masked=mask_pii(greeting))
+    )
     log_timeline(db, req.awb, "conversation_started", {"conversation_id": conv_id})
     db.commit()
 
@@ -190,12 +224,24 @@ async def eval_send_message(
     conv.status = result["status"]
     shipment.status = result["status"]
 
-    db.add(Message(conversation_id=conv.id, sender="customer", text_masked=result["masked_input"]))
-    db.add(Message(conversation_id=conv.id, sender="agent", text_masked=mask_pii(result["reply"])))
+    db.add(
+        Message(
+            conversation_id=conv.id,
+            sender="customer",
+            text_masked=result["masked_input"],
+        )
+    )
+    db.add(
+        Message(
+            conversation_id=conv.id,
+            sender="agent",
+            text_masked=mask_pii(result["reply"]),
+        )
+    )
 
     if result["outcome"]:
         conv.structured_outcome_json = json.dumps(result["outcome"])
-        tms_key = os.getenv("TMS_API_KEY", "")
+        tms_key = _CONV_TMS_KEYS.get(conversation_id) or os.getenv("TMS_API_KEY", "")
         if tms_key and result["outcome"]["action_type"] != "opt_out":
             await perform_idempotent_writeback(db, shipment.awb, tms_key, result["outcome"])
 
@@ -203,7 +249,11 @@ async def eval_send_message(
         db,
         shipment.awb,
         "turn_processed",
-        {"conversation_id": conv.id, "status": result["status"], "outcome": result["outcome"]},
+        {
+            "conversation_id": conv.id,
+            "status": result["status"],
+            "outcome": result["outcome"],
+        },
     )
     db.commit()
 
@@ -211,7 +261,10 @@ async def eval_send_message(
 
 
 @app.get("/api/ops/shipments")
-def list_shipments(status: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
+def list_shipments(
+    status: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
     q = db.query(Shipment)
     if status:
         q = q.filter(Shipment.status == status)
@@ -236,14 +289,21 @@ def set_takeover(awb: str, req: TakeoverRequest, db: Session = Depends(get_db)):
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
     shipment.human_takeover = 1 if req.enabled else 0
-    log_timeline(db, awb, "human_takeover_updated", {"enabled": req.enabled, "note": req.note})
+    log_timeline(
+        db, awb, "human_takeover_updated", {"enabled": req.enabled, "note": req.note}
+    )
     db.commit()
     return {"awb": awb, "human_takeover": bool(shipment.human_takeover)}
 
 
 @app.get("/api/ops/shipments/{awb}/timeline")
 def get_timeline(awb: str, db: Session = Depends(get_db)):
-    events = db.query(TimelineEvent).filter(TimelineEvent.awb == awb).order_by(TimelineEvent.id.asc()).all()
+    events = (
+        db.query(TimelineEvent)
+        .filter(TimelineEvent.awb == awb)
+        .order_by(TimelineEvent.id.asc())
+        .all()
+    )
     return [
         {
             "event_type": e.event_type,
@@ -251,6 +311,36 @@ def get_timeline(awb: str, db: Session = Depends(get_db)):
             "created_at": e.created_at.isoformat() if e.created_at else None,
         }
         for e in events
+    ]
+
+
+@app.get("/api/ops/shipments/{awb}/messages")
+def get_messages(awb: str, db: Session = Depends(get_db)):
+    shipment = db.query(Shipment).filter(Shipment.awb == awb).first()
+    if not shipment:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+    convs = (
+        db.query(Conversation)
+        .filter(Conversation.shipment_id == shipment.id)
+        .all()
+    )
+    conv_ids = [c.id for c in convs]
+    if not conv_ids:
+        return []
+    msgs = (
+        db.query(Message)
+        .filter(Message.conversation_id.in_(conv_ids))
+        .order_by(Message.id.asc())
+        .all()
+    )
+    return [
+        {
+            "conversation_id": m.conversation_id,
+            "sender": m.sender,
+            "text_masked": m.text_masked,
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+        }
+        for m in msgs
     ]
 
 
@@ -278,26 +368,46 @@ def ops_console():
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; background: #f6f8fa; color: #1f2328; }
     h1 { margin-bottom: 4px; }
-    .sub { color: #57606a; margin-bottom: 20px; }
-    .cards { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+    .sub { color: #57606a; margin-bottom: 18px; }
+    .cards { display: flex; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
     .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 18px; min-width: 150px; }
     .card .num { font-size: 24px; font-weight: 700; }
+    .toolbar { margin-bottom: 12px; display: flex; gap: 10px; align-items: center; }
+    select { padding: 6px 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; }
     table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; overflow: hidden; }
     th, td { padding: 10px 12px; border-bottom: 1px solid #d0d7de; text-align: left; font-size: 14px; }
     th { background: #f0f3f6; }
-    button { padding: 6px 10px; border: 1px solid #1f883d; background: #fff; color: #1f883d; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    button { padding: 5px 9px; border: 1px solid #1f883d; background: #fff; color: #1f883d; border-radius: 6px; cursor: pointer; font-size: 13px; margin-right: 4px; }
     button:hover { background: #1f883d; color: #fff; }
     button.sec { border-color: #0969da; color: #0969da; }
     button.sec:hover { background: #0969da; color: #fff; }
-    #timelineBox { margin-top: 20px; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; display: none; }
+    .panel { margin-top: 18px; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; display: none; }
+    .msg { padding: 8px 10px; margin: 6px 0; border-radius: 6px; font-size: 14px; }
+    .msg.agent { background: #ddf4ff; }
+    .msg.customer { background: #dafbe1; }
     pre { background: #f6f8fa; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
   </style>
 </head>
 <body>
   <h1>Dellivery NDR Rescue — Ops Console</h1>
-  <div class="sub">Live shipments, human takeover controls, and audit timeline · <a href="/docs">OpenAPI Docs</a></div>
+  <div class="sub">Live shipments, filters, masked conversation view, human takeover & audit timeline · <a href="/docs">OpenAPI Docs</a></div>
 
   <div class="cards" id="metrics"></div>
+
+  <div class="toolbar">
+    <label for="statusFilter"><strong>Filter status:</strong></label>
+    <select id="statusFilter" onchange="loadData()">
+      <option value="">All</option>
+      <option value="contacted">contacted</option>
+      <option value="resolved">resolved</option>
+      <option value="rto_confirmed">rto_confirmed</option>
+      <option value="opted_out">opted_out</option>
+      <option value="closed_abuse">closed_abuse</option>
+      <option value="reminder_sent">reminder_sent</option>
+      <option value="needs_ops">needs_ops</option>
+    </select>
+    <button class="sec" onclick="loadData()">Refresh</button>
+  </div>
 
   <table>
     <thead>
@@ -314,7 +424,12 @@ def ops_console():
     <tbody id="rows"></tbody>
   </table>
 
-  <div id="timelineBox">
+  <div id="chatBox" class="panel">
+    <h3 id="chatTitle">Conversation</h3>
+    <div id="chatMessages"></div>
+  </div>
+
+  <div id="timelineBox" class="panel">
     <h3 id="timelineTitle">Timeline</h3>
     <div id="timelineEvents"></div>
   </div>
@@ -322,32 +437,35 @@ def ops_console():
   <script>
     async function loadData() {
       const m = await (await fetch('/api/ops/metrics')).json();
-      document.getElementById('metrics').innerHTML = 
-        <div class="card"><div>Contacted</div><div class="num"></div></div>
-        <div class="card"><div>Resolved</div><div class="num"></div></div>
-        <div class="card"><div>Rescued %</div><div class="num">%</div></div>
-        <div class="card"><div>Avg Resolve (min)</div><div class="num"></div></div>
-      ;
+      document.getElementById('metrics').innerHTML = `
+        <div class="card"><div>Contacted</div><div class="num">${m.contacted}</div></div>
+        <div class="card"><div>Resolved</div><div class="num">${m.resolved}</div></div>
+        <div class="card"><div>Rescued %</div><div class="num">${m.rescued_pct}%</div></div>
+        <div class="card"><div>Avg Resolve (min)</div><div class="num">${m.avg_resolve_minutes}</div></div>
+      `;
 
-      const shipments = await (await fetch('/api/ops/shipments')).json();
-      document.getElementById('rows').innerHTML = shipments.map(s => 
+      const status = document.getElementById('statusFilter').value;
+      const url = status ? `/api/ops/shipments?status=${encodeURIComponent(status)}` : '/api/ops/shipments';
+      const shipments = await (await fetch(url)).json();
+      document.getElementById('rows').innerHTML = shipments.map(s => `
         <tr>
-          <td><strong></strong></td>
-          <td></td>
-          <td></td>
-          <td></td>
-          <td></td>
-          <td></td>
+          <td><strong>${s.awb}</strong></td>
+          <td>${s.failure_reason || '-'}</td>
+          <td>${s.language}</td>
+          <td>${s.status}</td>
+          <td>${s.opted_out ? 'YES' : 'No'}</td>
+          <td>${s.human_takeover ? 'ON' : 'Off'}</td>
           <td>
-            <button onclick="toggleTakeover('', )"></button>
-            <button class="sec" onclick="viewTimeline('')">Timeline</button>
+            <button onclick="toggleTakeover('${s.awb}', ${!s.human_takeover})">${s.human_takeover ? 'Release' : 'Takeover'}</button>
+            <button class="sec" onclick="viewChat('${s.awb}')">Chat</button>
+            <button class="sec" onclick="viewTimeline('${s.awb}')">Timeline</button>
           </td>
         </tr>
-      ).join('') || '<tr><td colspan="7">No shipments yet. Run /api/eval/conversations to populate.</td></tr>';
+      `).join('') || '<tr><td colspan="7">No shipments match this filter yet.</td></tr>';
     }
 
     async function toggleTakeover(awb, enabled) {
-      await fetch(/api/ops/shipments//takeover, {
+      await fetch(`/api/ops/shipments/${awb}/takeover`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled, note: 'ops console toggle' })
@@ -355,12 +473,21 @@ def ops_console():
       loadData();
     }
 
+    async function viewChat(awb) {
+      const msgs = await (await fetch(`/api/ops/shipments/${awb}/messages`)).json();
+      document.getElementById('chatBox').style.display = 'block';
+      document.getElementById('chatTitle').innerText = `Conversation (PII-Masked): ${awb}`;
+      document.getElementById('chatMessages').innerHTML = msgs.map(m =>
+        `<div class="msg ${m.sender}"><strong>${m.sender}:</strong> ${m.text_masked}</div>`
+      ).join('') || '<div>No messages recorded.</div>';
+    }
+
     async function viewTimeline(awb) {
-      const events = await (await fetch(/api/ops/shipments//timeline)).json();
+      const events = await (await fetch(`/api/ops/shipments/${awb}/timeline`)).json();
       document.getElementById('timelineBox').style.display = 'block';
-      document.getElementById('timelineTitle').innerText = Timeline: ;
+      document.getElementById('timelineTitle').innerText = `Timeline: ${awb}`;
       document.getElementById('timelineEvents').innerHTML = events.map(e =>
-        <div><strong></strong> <small>()</small><pre></pre></div>
+        `<div><strong>${e.event_type}</strong> <small>(${e.created_at || ''})</small><pre>${JSON.stringify(e.details, null, 2)}</pre></div>`
       ).join('');
     }
 
